@@ -1,0 +1,83 @@
+name: "Build Windows (desktop) - portable ZIP"
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'ZIP path in the repository (the project is built from this ZIP)'
+        required: false
+        default: 'AbtinBrowser_v3_2_34_fixed4.zip'
+      flutter_version:
+        description: 'Flutter version (empty = latest stable)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Flutter project (works whether pubspec.yaml is at the repo root or in a sub-folder)
+        id: src
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          ROOT="."
+          if [ -n "$ZIP_INPUT" ]; then
+            [ -f "$ZIP_INPUT" ] || { echo "::error::ZIP not found in the repository: $ZIP_INPUT"; exit 1; }
+            T="${RUNNER_TEMP//\\//}/src"
+            rm -rf "$T"; mkdir -p "$T"
+            unzip -q -o "$ZIP_INPUT" -d "$T" || 7z x -y "-o$T" "$ZIP_INPUT" > /dev/null
+            ROOT="$T"
+            echo "Building from ZIP: $ZIP_INPUT"
+          fi
+          PUB="$(find "$ROOT" -maxdepth 5 -name pubspec.yaml -not -path '*/packages/*' -not -path '*/.dart_tool/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)"
+          [ -n "$PUB" ] || { echo "::error::pubspec.yaml not found"; exit 1; }
+          echo "dir=$(dirname "$PUB")" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version }}
+
+      - name: Enable Windows desktop and generate the runner
+        shell: bash
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          flutter config --enable-windows-desktop
+          flutter create --platforms=windows --project-name abtin_browser --org ir.abtin .
+
+      - name: Dependencies
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: flutter pub get
+
+      - name: Configure MSVC compatibility for webview_windows
+        shell: bash
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          # cl.exe ignores CXXFLAGS but reads CL; also patch the plugin's CMakeLists itself.
+          echo 'CL=/D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS' >> "$GITHUB_ENV"
+          python tools/windows/patch_webview_windows.py
+
+      - name: Build
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: flutter build windows --release
+
+      - name: Package
+        shell: pwsh
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          $out = (Get-ChildItem build/windows -Recurse -Filter abtin_browser.exe | Select-Object -First 1).DirectoryName
+          Compress-Archive -Path "$out/*" -DestinationPath "$env:GITHUB_WORKSPACE/AbtinBrowser-Windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AbtinBrowser-Windows-x64
+          path: AbtinBrowser-Windows-x64.zip
